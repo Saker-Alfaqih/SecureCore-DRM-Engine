@@ -1,0 +1,10 @@
+{
+  "name": "secure-core",
+  "version-string": "1.0.0",
+  "dependencies": [
+    "openssl",
+    "jsoncpp",
+    "sqlcipher"
+  ],
+  "builtin-baseline": "ce35b1a53aac26d7fcdb8ee1ef7a8e4eea02d27b"
+}
