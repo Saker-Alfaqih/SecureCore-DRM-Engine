@@ -227,5 +227,20 @@ namespace SecureCore {
             return result;
         }
 
+        SC_Result VaultManager::ClearAllLicenses() {
+            std::lock_guard<std::recursive_mutex> lock(db_mutex);
+            if (!db_handle) return SC_Result::ERR_NOT_INITIALIZED;
+
+            char* errMsg = nullptr;
+            // مسح جميع الصفوف من جدول الرخص
+            int rc = sqlite3_exec(db_handle, "DELETE FROM Licenses;", NULL, NULL, &errMsg);
+
+            if (rc != SQLITE_OK) {
+                if (errMsg) sqlite3_free(errMsg);
+                return SC_Result::ERR_DB_CORRUPT;
+            }
+            return SC_Result::SUCCESS;
+        }
+
     
 }

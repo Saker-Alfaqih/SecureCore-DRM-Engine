@@ -48,6 +48,7 @@ namespace SecureCore {
 
             // حذف رخصة (عند انتهاء الصلاحية أو بطلب الخادم)
             SC_Result RevokeLicense(const std::string& contentId);
+            SC_Result ClearAllLicenses();
 
         private:
             VaultManager();

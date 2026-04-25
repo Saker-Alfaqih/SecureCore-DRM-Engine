@@ -145,10 +145,10 @@ namespace SecureCore {
                 debuggerDetected = true;
                 detectionMethod = "NtQueryInformationProcess";
             }
-            else if (CheckTimingAnomaly()) {
+           /* else if (CheckTimingAnomaly()) {
                 debuggerDetected = true;
                 detectionMethod = "Timing anomaly";
-            }
+            }*/
             else if (CheckHardwareBreakpoints()) {
                 debuggerDetected = true;
                 detectionMethod = "Hardware breakpoint";
@@ -163,10 +163,10 @@ namespace SecureCore {
                 debuggerDetected = true;
                 detectionMethod = "INT 3 breakpoint";
             }
-            else if (CheckExceptionDebugging()) {
+           /* else if (CheckExceptionDebugging()) {
                 debuggerDetected = true;
                 detectionMethod = "Exception debugging";
-            }
+            }*/
 
             if (debuggerDetected) {
                 m_detections++;

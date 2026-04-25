@@ -51,15 +51,17 @@ extern "C" {
 
     // دوال التراخيص الجديدة المشفرة
     SC_API int __cdecl SC_StoreLicense(const char* contentId, const char* keyHex);
-    SC_API int __cdecl SC_GetDecryptedKey(const char* contentId, char* outKeyBuffer, int size);
+    SC_API int __cdecl SC_GetDecryptedKey(const char* contentId, uint8_t* outKeyBuffer, int size, int* outTokenSize);
+    SC_API int __cdecl  SC_ClearLicenseKey();
 
+    
 
     // =============================================================
     // 3. تشغيل المحتوى (Playback - Video/Audio)
     // =============================================================
 
     // Open: يفتح الملف ويجهز السياق (ويحميه في الـ RAM فوراً)
-    SC_API void* __cdecl SC_File_Open(const wchar_t* path, uint8_t* key, uint8_t* iv, uint64_t offset, uint64_t len);
+    SC_API void* __cdecl SC_File_Open(const wchar_t* path, uint8_t* key, int tokenSize, uint8_t* iv, uint64_t offset, uint64_t len);
 
     // Read: يقرأ ويفك التشفير مباشرة في ذاكرة VLC
     SC_API int __cdecl SC_File_Read(void* opaque, uint8_t* buf, unsigned int len);
@@ -75,16 +77,15 @@ extern "C" {
     // 4. تشفير الفهرس والميتاداتا (Header Crypto)
     // =============================================================
 
-    SC_API void* __cdecl SC_HeaderCrypto_Init(uint8_t* key);
+    SC_API void* __cdecl SC_HeaderCrypto_Init(uint8_t* keyToken, int tokenSize);
     SC_API bool __cdecl SC_HeaderCrypto_Process(void* ctxPtr, uint8_t* data, int length, uint8_t* iv, long long offset);
     SC_API void __cdecl SC_HeaderCrypto_Close(void* opaque);
 
 
     // ========================================================= 
-    // 5. إعداد خصائص العلامة المائية وفحص النزاهة 
+    // 5. إعداد خصائص العلامة المائية   
     // ========================================================= 
 
-    SC_API bool __cdecl SC_CheckSystemIntegrity(); // (تعديل: إضافة SC_ لتوحيد الاسم)
     SC_API void __cdecl SC_Apply_Watermark(void* opaque, uint8_t* frameBuffer, int stride);
     SC_API void __cdecl SC_Set_Watermark_Config(void* opaque, int vidW, int vidH, int wmW, int wmH, uint8_t* pixelData, int mode);
 

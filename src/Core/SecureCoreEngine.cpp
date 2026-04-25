@@ -4,7 +4,7 @@
 #include "Hardware/HWIDGenerator.h"
 #include "Crypto/AES_Core.h"
 #include "Security/Watermark/Watermark_Video.h"
-#include "Security/TimeIntegrityGuard.h"
+
 #include "Security/Watermark/Watermark_Pdf.h" 
 #include "Database/VaultManager.h"
 #include "Crypto/CryptoWrapper.h"
@@ -24,6 +24,7 @@
 #include "../Security/IntegrityMonitor/MemoryProtectionLayer.h"
 #include "../Security/IntegrityMonitor/SecureKeyHandler.h"
 #include "../Security/VmEnvironmentDetector/VmEnvironmentDetector.h"
+#include "Security/TimeIntegrityGuard.h"
 
 // --- مكتبات النظام و C++ ---
 #include <cstring>
@@ -39,6 +40,10 @@ namespace SecureCore {
     // =========================================================
     // الهياكل الداخلية للتشفير (Internal Structs)
     // =========================================================
+
+    // 1. تقديم تعريف الهيكل لتجنب أخطاء الكومبايلر (Forward Declaration)
+    struct SecurePDFReader;
+
     struct SecureFileContext {
         FILE* file;
         uint64_t content_start;
@@ -47,6 +52,10 @@ namespace SecureCore {
         uint64_t current_offset;
         uint8_t iv[16];
         WatermarkEngine* wmEngine;
+
+        // 🔥 الترقية المعمارية: الاحتفاظ بالمستند والقارئ في الذاكرة (Stateful)
+        FPDF_DOCUMENT pdfDoc;
+        SecurePDFReader* pdfReader;
     };
 
     // =========================================================
@@ -92,6 +101,7 @@ namespace SecureCore {
             m_antiDebugSystem.reset();
             m_selfIntegrityCheck.reset();
             m_vmDetector.reset();
+            m_timeGuard.reset();
             m_memoryProtectionLayer.reset();
             m_secureKeyHandler.reset();
         }
@@ -200,6 +210,7 @@ namespace SecureCore {
                 if (m_antiDebugSystem) m_antiDebugSystem->Start();
                 if (m_selfIntegrityCheck) m_selfIntegrityCheck->Start();
                 if (m_vmDetector) m_vmDetector->Start();
+                if (m_timeGuard) m_timeGuard->Start();
                 if (m_memoryProtectionLayer) m_memoryProtectionLayer->Start();
                 if (m_secureKeyHandler) m_secureKeyHandler->Start();
             }
@@ -254,6 +265,7 @@ namespace SecureCore {
             if (m_selfIntegrityCheck) m_selfIntegrityCheck->Stop();
             if (m_antiDebugSystem) m_antiDebugSystem->Stop();
             if (m_vmDetector) m_vmDetector->Stop();
+            if (m_timeGuard) m_timeGuard->Stop();
             if (m_apiHookDetection) m_apiHookDetection->Stop();
             if (m_iatIntegrityCheck) m_iatIntegrityCheck->Stop();
 
@@ -282,9 +294,15 @@ namespace SecureCore {
     // =========================================================
 
 
-    void* SecureCoreEngine::File_Open(const wchar_t* path, uint8_t* key, uint8_t* iv, uint64_t offset, uint64_t len) {
+    void* SecureCoreEngine::File_Open(const wchar_t* path, uint8_t* keyToken, int tokenSize, uint8_t* iv, uint64_t offset, uint64_t len) {
         FILE* f = nullptr;
         if (_wfopen_s(&f, path, L"rb") != 0 || !f) return nullptr;
+
+        // حماية من المدخلات الفارغة
+        if (!keyToken || tokenSize <= 0) {
+            fclose(f);
+            return nullptr;
+        }
 
         SecureFileContext* ctx = new SecureFileContext();
         ctx->file = f;
@@ -293,37 +311,62 @@ namespace SecureCore {
         ctx->current_offset = 0;
         ctx->wmEngine = nullptr;
 
-        // 🛡️ [حماية الذاكرة 1]: قفل الـ Struct الخاص ببيانات الملف في الرام
-        // يمنع ويندوز من إرساله إلى القرص الصلب (Pagefile)
+        // 🛡️ قفل سياق الملف
         if (m_memoryProtectionLayer) {
             m_memoryProtectionLayer->LockMemory(ctx, sizeof(SecureFileContext));
         }
 
-        ctx->aes_ctx = InitAES_Core(key);
-        if (!ctx->aes_ctx) {
-            // فك القفل قبل الحذف إذا فشل التشفير
-            if (m_memoryProtectionLayer) {
-                m_memoryProtectionLayer->UnlockMemory(ctx, sizeof(SecureFileContext));
-            }
+        // ================================================================
+        // 🚀 فك تشفير DPAPI للحصول على المفتاح الأصلي في الذاكرة
+        // ================================================================
+        std::vector<uint8_t> encryptedToken(keyToken, keyToken + tokenSize);
+        std::vector<uint8_t> realKey;
+
+        if (m_secureKeyHandler) {
+            realKey = m_secureKeyHandler->DecryptKey(encryptedToken);
+        }
+        else {
+            realKey = encryptedToken;
+        }
+
+        // إذا فشل فك التشفير
+        if (realKey.empty()) {
+            if (m_memoryProtectionLayer) m_memoryProtectionLayer->UnlockMemory(ctx, sizeof(SecureFileContext));
             fclose(f);
             delete ctx;
             return nullptr;
         }
 
-        // 🛡️ [حماية الذاكرة 2]: قفل سياق الـ AES الحساس جداً
+        // تهيئة AES بالمفتاح الحقيقي
+        ctx->aes_ctx = InitAES_Core(realKey.data());
+
+        // 🛡️ تصفير وإعدام المفتاح الحقيقي من الذاكرة فوراً بعد إطعامه لـ AES!
+        if (m_memoryProtectionLayer) {
+            m_memoryProtectionLayer->SecureZeroMemory(realKey.data(), realKey.size());
+        }
+
+        if (!ctx->aes_ctx) {
+            if (m_memoryProtectionLayer) m_memoryProtectionLayer->UnlockMemory(ctx, sizeof(SecureFileContext));
+            fclose(f);
+            delete ctx;
+            return nullptr;
+        }
+
+        // 🛡️ قفل سياق AES
         if (m_memoryProtectionLayer) {
             m_memoryProtectionLayer->LockMemory(ctx->aes_ctx, sizeof(AES_Context));
         }
 
-        // 🛡️ [حماية الذاكرة 3]: مسح المفتاح الأصلي الممرر للدالة فوراً
-        // بمجرد أن أخذنا منه سياق AES، لم نعد نحتاجه. يجب إعدامه من الذاكرة!
-        if (m_memoryProtectionLayer && key != nullptr) {
-            // نمسح 32 بايت (بافتراض AES-256) أو 16 بايت لـ AES-128
-            m_memoryProtectionLayer->SecureZeroMemory(key, 32);
+        // 🛡️ تصفير الصندوق المشفر القادم من C# زيادة في الأمان
+        if (m_memoryProtectionLayer && keyToken != nullptr) {
+            m_memoryProtectionLayer->SecureZeroMemory(keyToken, tokenSize);
         }
 
         if (iv != nullptr) memcpy(ctx->iv, iv, 16);
         else memset(ctx->iv, 0, 16);
+
+        ctx->pdfDoc = nullptr;
+        ctx->pdfReader = nullptr;
 
         return (void*)ctx;
     }
@@ -357,7 +400,17 @@ namespace SecureCore {
     void SecureCoreEngine::File_Close(void* opaque) {
         SecureFileContext* ctx = (SecureFileContext*)opaque;
         if (ctx) {
+
+            // 🔥 إغلاق وتدمير مستند PDFium إذا كان مفتوحاً (التنظيف النهائي)
+            if (ctx->pdfDoc) FPDF_CloseDocument(ctx->pdfDoc);
+            if (ctx->pdfReader) delete ctx->pdfReader;
+
             if (ctx->file) fclose(ctx->file);
+
+            if (ctx->wmEngine != nullptr) {
+                delete ctx->wmEngine;
+                ctx->wmEngine = nullptr; 
+            }
 
             if (ctx->aes_ctx) {
                 // 🛡️ [حماية الذاكرة 4]: فك قفل AES_Context ثم تدميره
@@ -377,8 +430,41 @@ namespace SecureCore {
     // =========================================================
     // دوال الفهرس والميتاداتا
     // =========================================================
-    void* SecureCoreEngine::HeaderCrypto_Init(uint8_t* key) {
-        return (void*)InitAES_Core(key);
+    // =========================================================
+ 
+    void* SecureCoreEngine::HeaderCrypto_Init(uint8_t* keyToken, int tokenSize) {
+        if (!keyToken || tokenSize <= 0) return nullptr;
+
+        // 1. استلام الصندوق المغلق
+        std::vector<uint8_t> encryptedToken(keyToken, keyToken + tokenSize);
+        std::vector<uint8_t> realKey;
+
+        // 🚀 2. فك التشفير اللحظي بـ DPAPI
+        if (m_secureKeyHandler) {
+            realKey = m_secureKeyHandler->DecryptKey(encryptedToken);
+        }
+        else {
+            realKey = encryptedToken;
+        }
+
+        if (realKey.empty()) return nullptr;
+
+        // 3. تهيئة محرك AES للميتاداتا
+        AES_Context* ctx = InitAES_Core(realKey.data());
+
+        // 🛡️ 4. التنظيف العسكري وحماية الذاكرة
+        if (m_memoryProtectionLayer) {
+            // أ. قفل سياق AES في الـ RAM لمنع تسريبه للقرص
+            if (ctx) m_memoryProtectionLayer->LockMemory(ctx, sizeof(AES_Context));
+
+            // ب. إعدام المفتاح الحقيقي من الذاكرة فوراً
+            m_memoryProtectionLayer->SecureZeroMemory(realKey.data(), realKey.size());
+
+            // ج. إعدام الصندوق الوارد من C# زيادة في الأمان
+            //m_memoryProtectionLayer->SecureZeroMemory(keyToken, tokenSize);
+        }
+
+        return (void*)ctx;
     }
 
     bool SecureCoreEngine::HeaderCrypto_Process(void* ctxPtr, uint8_t* data, int length, uint8_t* iv, long long offset) {
@@ -389,7 +475,13 @@ namespace SecureCore {
 
     void SecureCoreEngine::HeaderCrypto_Close(void* opaque) {
         AES_Context* ctx = (AES_Context*)opaque;
-        if (ctx) CleanupAES_Core(ctx);
+        if (ctx) {
+            // 🛡️ فك القفل عن الذاكرة حتى يستطيع نظام التشغيل تنظيفها
+            if (m_memoryProtectionLayer) {
+                m_memoryProtectionLayer->UnlockMemory(ctx, sizeof(AES_Context));
+            }
+            CleanupAES_Core(ctx);
+        }
     }
 
     // =========================================================
@@ -450,26 +542,69 @@ namespace SecureCore {
         catch (...) { return SC_Result::ERR_INTEGRITY_FAIL; }
     }
  
-       int SecureCoreEngine::GetDecryptedKeyToBuffer(const char* contentId, char* outKeyBuffer, int size) {
+    int SecureCoreEngine::GetDecryptedKeyToBuffer(const char* contentId, uint8_t* outKeyBuffer, int size, int* outTokenSize) {
         try {
-            if (!contentId || !outKeyBuffer || size <= 0) return (int)SC_Result::ERR_INVALID_PARAM;
-            std::string rawKey;
-            SC_Result res = GetDecryptedKey(contentId, rawKey);
-            if (res == SC_Result::SUCCESS) {
-                if (rawKey.length() >= size) return (int)SC_Result::ERR_BUFFER_TOO_SMALL;
-                strcpy_s(outKeyBuffer, size, rawKey.c_str());
+            if (!contentId || !outKeyBuffer || !outTokenSize || size <= 0) return (int)SC_Result::ERR_INVALID_PARAM;
+
+            // 1. جلب المفتاح الأصلي
+            std::string rawKeyHex;
+            SC_Result res = GetDecryptedKey(contentId, rawKeyHex);
+            if (res != SC_Result::SUCCESS) return (int)res;
+
+            // 2. تحويل النص إلى بايتات حقيقية
+            auto rawKeyBytes = CryptoWrapper::HexToBytes(rawKeyHex);
+
+            // 🚀 3. تشفير المفتاح باستخدام DPAPI (تغليفه)
+            std::vector<uint8_t> encryptedToken;
+            if (m_secureKeyHandler) {
+                encryptedToken = m_secureKeyHandler->EncryptKey(rawKeyBytes);
             }
-            return (int)res;
+            else {
+                encryptedToken = rawKeyBytes;
+            }
+
+            // 4. التحقق من أن حجم الـ Buffer القادم من C# يكفي للصندوق المشفر
+            if (encryptedToken.size() > (size_t)size) {
+                if (m_memoryProtectionLayer) m_memoryProtectionLayer->SecureZeroMemory(rawKeyBytes.data(), rawKeyBytes.size());
+                return (int)SC_Result::ERR_BUFFER_TOO_SMALL;
+            }
+
+            // 5. نسخ الصندوق المشفر إلى Buffer وتحديد حجمه الدقيق لـ C#
+            memcpy(outKeyBuffer, encryptedToken.data(), encryptedToken.size());
+            *outTokenSize = (int)encryptedToken.size();
+
+            // 🛡️ 6. مسح المفتاح الأصلي المكشوف من الذاكرة فوراً!
+            if (m_memoryProtectionLayer) {
+                m_memoryProtectionLayer->SecureZeroMemory(rawKeyBytes.data(), rawKeyBytes.size());
+            }
+
+            return (int)SC_Result::SUCCESS;
         }
         catch (...) { return (int)SC_Result::ERR_UNKNOWN; }
+
+    }
+   
+    SC_Result SecureCoreEngine::ClearLicenseKey() {
+        if (!m_dbInitialized) return SC_Result::ERR_NOT_INITIALIZED;
+        try {
+            SC_Result dbRes = VaultManager::GetInstance().ClearAllLicenses();
+            if (dbRes != SC_Result::SUCCESS) return dbRes;
+            return SC_Result::SUCCESS;
+        }
+        catch (...) { return SC_Result::ERR_INTEGRITY_FAIL; }
     }
 
+  
     // =========================================================
     // دوال العلامة المائية والأمان (Watermark & System Integrity)
     // =========================================================
     void SecureCoreEngine::Set_Watermark_Config(void* opaque, int vidW, int vidH, int wmW, int wmH, uint8_t* pixelData, int mode) {
         SecureFileContext* ctx = (SecureFileContext*)opaque;
-        if (!ctx || !ctx->wmEngine) return;
+        if (!ctx) return;
+
+        if (ctx->wmEngine == nullptr) {
+            ctx->wmEngine = new WatermarkEngine();
+        }
 
         WatermarkConfig cfg = { };
         cfg.width = wmW;
@@ -488,10 +623,7 @@ namespace SecureCore {
         ctx->wmEngine->BurnWatermark(frameBuffer, stride);
     }
 
-    bool SecureCoreEngine::CheckSystemIntegrity() {
-        return IsTimeFlowBroken(); // فحص التلاعب بالوقت
-    }
-
+ 
     // =========================================================
     // دوال الـ PDF 
     // =========================================================
@@ -515,6 +647,19 @@ namespace SecureCore {
 
     bool g_isPdfEngineInitialized = false;
 
+    // 💡 دالة مساعدة مخفية (Helper) لضمان تحميل المستند مرة واحدة فقط
+    FPDF_DOCUMENT GetOrLoadPDF(SecureFileContext* ctx) {
+        if (!ctx) return nullptr;
+
+        // إذا لم يتم تحميل المستند من قبل، قم بتحميله الآن واحتفظ به!
+        if (ctx->pdfDoc == nullptr) {
+            ctx->pdfReader = new SecurePDFReader(ctx, ctx->content_len);
+            ctx->pdfDoc = FPDF_LoadCustomDocument(ctx->pdfReader, NULL);
+        }
+        // إذا كان محملاً مسبقاً، أعده فوراً دون إضاعة الوقت!
+        return ctx->pdfDoc;
+    }
+
     void SecureCoreEngine::PDF_Init() {
         if (g_isPdfEngineInitialized) return;
         FPDF_LIBRARY_CONFIG config;
@@ -534,36 +679,33 @@ namespace SecureCore {
     }
 
     int SecureCoreEngine::GetPageCount(void* fileCtx, unsigned long fileLength) {
-        if (!fileCtx) return 0;
-        SecurePDFReader reader(fileCtx, fileLength);
-        FPDF_DOCUMENT doc = FPDF_LoadCustomDocument(&reader, NULL);
+        SecureFileContext* ctx = (SecureFileContext*)fileCtx;
+        FPDF_DOCUMENT doc = GetOrLoadPDF(ctx);
+
         if (!doc) return 0;
-        int count = FPDF_GetPageCount(doc);
-        FPDF_CloseDocument(doc);
-        return count;
+        return FPDF_GetPageCount(doc);
     }
 
     bool SecureCoreEngine::GetPageSize(void* fileCtx, unsigned long fileLength, int pageIndex, double* width, double* height) {
-        if (!fileCtx) return false;
-        SecurePDFReader reader(fileCtx, fileLength);
-        FPDF_DOCUMENT doc = FPDF_LoadCustomDocument(&reader, NULL);
+        SecureFileContext* ctx = (SecureFileContext*)fileCtx;
+        FPDF_DOCUMENT doc = GetOrLoadPDF(ctx);
+
         if (!doc) return false;
-        bool success = FPDF_GetPageSizeByIndex(doc, pageIndex, width, height) != 0;
-        FPDF_CloseDocument(doc);
-        return success;
+        return FPDF_GetPageSizeByIndex(doc, pageIndex, width, height) != 0;
     }
 
     bool SecureCoreEngine::RenderPDFPage_Secure(void* fileCtx, int pageIndex, int width, int height, void* outBuffer, const wchar_t* watermark) {
         if (!fileCtx || !outBuffer) return false;
 
         SecureFileContext* ctx = (SecureFileContext*)fileCtx;
-        SecurePDFReader reader(ctx, ctx->content_len);
 
-        FPDF_DOCUMENT doc = FPDF_LoadCustomDocument(&reader, NULL);
+        // 🚀 الحصول على المستند فوراً من الذاكرة (بدون إعادة قراءة الفهرس)
+        FPDF_DOCUMENT doc = GetOrLoadPDF(ctx);
         if (!doc) return false;
 
+        // تحميل الصفحة المطلوبة فقط
         FPDF_PAGE page = FPDF_LoadPage(doc, pageIndex);
-        if (!page) { FPDF_CloseDocument(doc); return false; }
+        if (!page) return false;
 
         FPDF_BITMAP bitmap = FPDFBitmap_CreateEx(width, height, FPDFBitmap_BGRA, outBuffer, width * 4);
         FPDFBitmap_FillRect(bitmap, 0, 0, width, height, 0xFFFFFFFF);
@@ -575,10 +717,9 @@ namespace SecureCore {
 
         FPDFBitmap_Destroy(bitmap);
         FPDF_ClosePage(page);
-        FPDF_CloseDocument(doc);
+
         return true;
     }
-
     // =========================================================
     // دوال الحماية المتبقية (Threats & Modules)
     // =========================================================
@@ -728,6 +869,9 @@ namespace SecureCore {
             m_vmDetector = std::make_unique<VmEnvironmentDetector>();
             m_vmDetector->Initialize();
 
+            m_timeGuard = std::make_unique<TimeIntegrityGuard>();
+            m_timeGuard->Initialize();
+
             m_memoryProtectionLayer = std::make_unique<MemoryProtectionLayer>();
             m_memoryProtectionLayer->Initialize();
 
@@ -750,6 +894,7 @@ namespace SecureCore {
         if (m_antiDebugSystem) m_antiDebugSystem->SetThreatCallback(&SecureCoreEngine::RouteThreatEvent);
         if (m_selfIntegrityCheck) m_selfIntegrityCheck->SetThreatCallback(&SecureCoreEngine::RouteThreatEvent);
         if (m_vmDetector) m_vmDetector->SetThreatCallback(&SecureCoreEngine::RouteThreatEvent);
+        if (m_timeGuard) m_timeGuard->SetThreatCallback(&SecureCoreEngine::RouteThreatEvent);
     }
 
 } // namespace SecureCore

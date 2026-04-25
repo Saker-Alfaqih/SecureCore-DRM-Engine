@@ -52,7 +52,9 @@ public:
 
 private:
     // Key storage
-    std::unordered_map<std::string, std::vector<uint8_t>> m_keyStorage;
+    std::unordered_map<std::string,
+    std::vector<uint8_t>> m_keyStorage;
+    std::vector<uint8_t> m_sessionEntropy;
     mutable std::mutex m_mutex;
     
     // Frame encryption key
@@ -62,6 +64,7 @@ private:
     
     // Key protection
     bool m_useDPAPI;
+   
 };
 
 } // namespace SecureCore

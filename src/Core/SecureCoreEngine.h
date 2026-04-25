@@ -41,6 +41,7 @@ namespace SecureCore {
     class MemoryProtectionLayer;
     class SecureKeyHandler;
     class VmEnvironmentDetector;
+    class TimeIntegrityGuard;
 
     /**
      * @brief المحرك الموحد: ينسق جميع وحدات الحماية وعمليات فك التشفير
@@ -75,7 +76,7 @@ namespace SecureCore {
         // =====================================================
         // 3. دوال الملفات وفك التشفير (File I/O)
         // =====================================================
-        void* File_Open(const wchar_t* path, uint8_t* key, uint8_t* iv, uint64_t offset, uint64_t len);
+        void* File_Open(const wchar_t* path, uint8_t* keyToken, int tokenSize, uint8_t* iv, uint64_t offset, uint64_t len);
         int File_Read(void* opaque, uint8_t* buf, unsigned int len);
         int File_Seek(void* opaque, uint64_t offset);
         void File_Close(void* opaque);
@@ -83,7 +84,7 @@ namespace SecureCore {
         // =====================================================
         // 4. دوال الميتاداتا
         // =====================================================
-        void* HeaderCrypto_Init(uint8_t* key);
+        void* HeaderCrypto_Init(uint8_t* keyToken, int tokenSize);
         bool HeaderCrypto_Process(void* ctxPtr, uint8_t* data, int length, uint8_t* iv, long long offset);
         void HeaderCrypto_Close(void* opaque);
 
@@ -92,14 +93,15 @@ namespace SecureCore {
         // =====================================================
         SC_Result ImportLicense(const std::string& contentId, const std::string& rawKeyHex);
         SC_Result GetDecryptedKey(const std::string& contentId, std::string& outRawKeyHex);
-        int GetDecryptedKeyToBuffer(const char* contentId, char* outKeyBuffer, int size);
+        int GetDecryptedKeyToBuffer(const char* contentId, uint8_t* outKeyBuffer, int size, int* outTokenSize);
+        SC_Result ClearLicenseKey();
 
         // =====================================================
         // 6. دوال العلامة المائية والأمان
         // =====================================================
         void Set_Watermark_Config(void* opaque, int vidW, int vidH, int wmW, int wmH, uint8_t* pixelData, int mode);
         void Apply_Watermark(void* opaque, uint8_t* frameBuffer, int stride);
-        bool CheckSystemIntegrity();
+       
 
         // =====================================================
         // 7. دوال محرك PDF
@@ -165,6 +167,7 @@ namespace SecureCore {
         std::unique_ptr<ModuleInspector> m_moduleInspector;
         std::unique_ptr<ThreatClassifier> m_threatClassifier;
         std::unique_ptr<TamperResponseManager> m_tamperResponseManager;
+        std::unique_ptr<TimeIntegrityGuard> m_timeGuard;
 
         // Modules - Level 2 (Enterprise DRM)
         std::unique_ptr<IATIntegrityCheck> m_iatIntegrityCheck;

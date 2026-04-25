@@ -62,8 +62,8 @@ SC_API int __cdecl SC_GetHardwareID(char* buffer, int size) {
 // دوال فتح وقراءة الملفات (Video/Audio)
 // =========================================================
 
-SC_API void* __cdecl SC_File_Open(const wchar_t* path, uint8_t* key, uint8_t* iv, uint64_t offset, uint64_t len) {
-    return SecureCoreEngine::GetInstance().File_Open(path, key, iv, offset, len);
+SC_API void* __cdecl SC_File_Open(const wchar_t* path, uint8_t* key, int tokenSize, uint8_t* iv, uint64_t offset, uint64_t len) {
+    return SecureCoreEngine::GetInstance().File_Open(path, key, tokenSize, iv, offset, len);
 }
 
 
@@ -83,8 +83,8 @@ SC_API void __cdecl SC_File_Close(void* opaque) {
 // دوال التشفير الخاص بالفهرس (Header/Metadata)
 // =========================================================
 
-SC_API void* __cdecl SC_HeaderCrypto_Init(uint8_t* key) {
-    return SecureCoreEngine::GetInstance().HeaderCrypto_Init(key);
+SC_API void* __cdecl SC_HeaderCrypto_Init(uint8_t* keyToken, int tokenSize) {
+    return SecureCoreEngine::GetInstance().HeaderCrypto_Init(keyToken, tokenSize);
 }
 
 SC_API bool __cdecl SC_HeaderCrypto_Process(void* ctxPtr, uint8_t* data, int length, uint8_t* iv, long long offset) {
@@ -103,8 +103,11 @@ SC_API int __cdecl SC_StoreLicense(const char* contentId, const char* keyHex) {
     return (int)SecureCoreEngine::GetInstance().ImportLicense(contentId, keyHex);
 }
 
-SC_API int __cdecl SC_GetDecryptedKey(const char* contentId, char* outKeyBuffer, int size) {
-    return SecureCoreEngine::GetInstance().GetDecryptedKeyToBuffer(contentId, outKeyBuffer, size);
+SC_API int __cdecl SC_GetDecryptedKey(const char* contentId, uint8_t* outKeyBuffer, int size, int* outTokenSize) {
+    return SecureCoreEngine::GetInstance().GetDecryptedKeyToBuffer(contentId, outKeyBuffer, size, outTokenSize);
+}
+SC_API int __cdecl  SC_ClearLicenseKey() {
+    return (int)SecureCoreEngine::GetInstance().ClearLicenseKey();
 }
 
 
@@ -118,10 +121,6 @@ SC_API void __cdecl SC_Set_Watermark_Config(void* opaque, int vidW, int vidH, in
 
 SC_API void __cdecl SC_Apply_Watermark(void* opaque, uint8_t* frameBuffer, int stride) {
     SecureCoreEngine::GetInstance().Apply_Watermark(opaque, frameBuffer, stride);
-}
-
-SC_API bool __cdecl SC_CheckSystemIntegrity() {
-    return SecureCoreEngine::GetInstance().CheckSystemIntegrity();
 }
 
 // =========================================================

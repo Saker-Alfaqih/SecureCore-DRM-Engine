@@ -1,10 +1,12 @@
-﻿#include "time.h" 
-#include <windows.h> 
-#include <winternl.h> 
-#include <cmath> 
-#include <string> 
-#include <wininet.h> 
-// تعريفات ضرورية لدوال النظام 
+﻿#include "TimeIntegrityGuard.h"
+#include <cmath>
+#include <wininet.h>
+#include <shlobj.h> 
+// للوصول لمجلدات المستخدم
+#pragma comment(lib, "shell32.lib") // لربط مكتبة المسارات
+#pragma comment(lib, "wininet.lib")
+
+// تعريفات ضرورية لدوال النظام
 typedef NTSTATUS(WINAPI* PNtQuerySystemInformation)(
     SYSTEM_INFORMATION_CLASS SystemInformationClass,
     PVOID SystemInformation,
@@ -17,207 +19,285 @@ typedef struct _KSYSTEM_TIME_INFORMATION {
     LARGE_INTEGER KeSystemTime;
     LARGE_INTEGER ExpTimeZoneBias;
 } KSYSTEM_TIME_INFORMATION, * PKSYSTEM_TIME_INFORMATION;
-// هذا السطر يخبر المترجم بربط مكتبة WinINet تلقائياً 
-#pragma comment(lib, "wininet.lib") 
 
 namespace SecureCore {
 
-        // دالة مساعدة لقراءة الوقت من الريجستري 
-        bool GetLastShutdownTime(ULARGE_INTEGER* shutdownTime) {
+    TimeIntegrityGuard::TimeIntegrityGuard() : ProtectionModuleBase("TimeIntegrityGuard"), m_isRunning(false) {}
+
+    TimeIntegrityGuard::~TimeIntegrityGuard() {
+        Shutdown();
+    }
+
+    ResultCode TimeIntegrityGuard::Initialize() {
+        return ResultCode::Success;
+    }
+
+    ResultCode TimeIntegrityGuard::Start() {
+        if (m_isRunning.load()) return ResultCode::Success;
+
+        try {
+            // 1. أخذ المرساة الزمنية
+            m_startupTicks = GetTickCount64();
+            FILETIME currentFt;
+            GetSystemTimeAsFileTime(&currentFt);
+            ULARGE_INTEGER nowTime;
+            nowTime.LowPart = currentFt.dwLowDateTime;
+            nowTime.HighPart = currentFt.dwHighDateTime;
+            m_startupTime = nowTime.QuadPart;
+
+            // 🚨 2. الفحص الفوري قبل التشغيل (الحالة الأولى)
+            if (IsTimeFlowBroken()) {
+                try {
+                    ThreatEvent event;
+                    memset(&event, 0, sizeof(ThreatEvent)); // تصفير آمن للذاكرة
+                    event.level = ThreatLevel::Critical;
+                    event.category = ThreatCategory::Debugging;
+                    if (m_threatCallback) m_threatCallback(event);
+                }
+                catch (...) {} // ابتلع الخطأ إذا فشل الإرسال لـ C#
+
+                return ResultCode::SystemError; // نمنع التشغيل
+            }
+
+            m_isRunning.store(true);
+
+            // 🛡️ تشغيل الخيط محمي بـ try-catch لمنع الانهيار
+            m_monitorThread = std::thread([this]() {
+                try {
+                    this->MonitorLoop();
+                }
+                catch (...) {
+                    this->m_isRunning.store(false);
+                }
+                });
+        }
+        catch (...) {
+            m_isRunning.store(false);
+            return ResultCode::SystemError;
+        }
+
+        return ResultCode::Success;
+    }
+
+    bool TimeIntegrityGuard::IsTimeFlowBroken() {
+        try {
+            FILETIME currentFt;
+            GetSystemTimeAsFileTime(&currentFt);
+            ULARGE_INTEGER nowTime;
+            nowTime.LowPart = currentFt.dwLowDateTime;
+            nowTime.HighPart = currentFt.dwHighDateTime;
+
+            // 💡 دالة داخلية سريعة لفحص أي ملف أو مجلد
+            auto checkFutureFile = [&](LPCWSTR path) {
+                // 🛡️ حماية SEH لدوال نظام الويندوز
+                __try {
+                    WIN32_FILE_ATTRIBUTE_DATA fileInfo;
+                    if (GetFileAttributesExW(path, GetFileExInfoStandard, &fileInfo)) {
+                        ULARGE_INTEGER fileTimeW, fileTimeC;
+
+                        fileTimeW.LowPart = fileInfo.ftLastWriteTime.dwLowDateTime;
+                        fileTimeW.HighPart = fileInfo.ftLastWriteTime.dwHighDateTime;
+
+                        fileTimeC.LowPart = fileInfo.ftCreationTime.dwLowDateTime;
+                        fileTimeC.HighPart = fileInfo.ftCreationTime.dwHighDateTime;
+
+                        ULONGLONG margin = 6000000000LL;
+
+                        if (fileTimeW.QuadPart > (nowTime.QuadPart + margin)) return true;
+                        if (fileTimeC.QuadPart > (nowTime.QuadPart + margin)) return true;
+                    }
+                }
+                __except (EXCEPTION_EXECUTE_HANDLER) {
+                    return false; // إذا كان الملف محمياً أو المسار تالفاً، نمر بأمان
+                }
+                return false;
+                };
+
+            WCHAR tempPath[MAX_PATH];
+            if (GetTempPathW(MAX_PATH, tempPath)) {
+                if (checkFutureFile(tempPath)) return true;
+            }
+
+            WCHAR appDataPath[MAX_PATH];
+            if (SUCCEEDED(SHGetFolderPathW(NULL, CSIDL_LOCAL_APPDATA, NULL, 0, appDataPath))) {
+                if (checkFutureFile(appDataPath)) return true;
+            }
+
+            WCHAR modulePath[MAX_PATH];
+            if (GetModuleFileNameW(NULL, modulePath, MAX_PATH)) {
+                if (checkFutureFile(modulePath)) return true;
+            }
+
+            ULARGE_INTEGER lastShutdown;
+            if (GetLastShutdownTime(&lastShutdown)) {
+                if (lastShutdown.QuadPart > (nowTime.QuadPart + 6000000000LL)) {
+                    return true;
+                }
+            }
+        }
+        catch (...) {
+            return false;
+        }
+
+        return false;
+    }
+
+    void TimeIntegrityGuard::MonitorLoop() {
+        while (m_isRunning.load()) {
+
+            // 🛡️ درع داخلي لحماية دورة الفحص
+            try {
+                ULONGLONG currentTicks = GetTickCount64();
+                FILETIME currentFt;
+                GetSystemTimeAsFileTime(&currentFt);
+                ULARGE_INTEGER nowTime;
+                nowTime.LowPart = currentFt.dwLowDateTime;
+                nowTime.HighPart = currentFt.dwHighDateTime;
+                ULONGLONG currentTime = nowTime.QuadPart;
+
+                long long elapsedRealSeconds = (currentTicks - m_startupTicks) / 1000;
+                long long elapsedFakeSeconds = (currentTime - m_startupTime) / 10000000LL;
+                long long timeDifference = std::abs(elapsedRealSeconds - elapsedFakeSeconds);
+
+                bool triggered = false;
+
+                if (timeDifference > 10) {
+                    triggered = true;
+                }
+                else if (IsTimeFlowBroken()) {
+                    triggered = true;
+                }
+
+                if (triggered) {
+                    ThreatEvent event;
+                    memset(&event, 0, sizeof(ThreatEvent));
+                    event.level = ThreatLevel::Critical;
+                    event.category = ThreatCategory::Debugging;
+                    if (m_threatCallback) m_threatCallback(event);
+                    break;
+                }
+            }
+            catch (...) {}
+
+            // 🛡️ نوم متجاوب ومحمي
+            try {
+                for (int i = 0; i < 5 && m_isRunning.load(); ++i) {
+                    std::this_thread::sleep_for(std::chrono::seconds(1));
+                }
+            }
+            catch (...) {
+                break;
+            }
+        }
+    }
+
+    ResultCode TimeIntegrityGuard::Stop() {
+        if (!m_isRunning.load()) return ResultCode::Success;
+
+        m_isRunning.store(false);
+
+        // 🛡️ إغلاق الخيط بسلام ومنع خطأ std::abort
+        try {
+            if (m_monitorThread.joinable()) {
+                m_monitorThread.join();
+            }
+        }
+        catch (...) {
+            try { m_monitorThread.detach(); }
+            catch (...) {}
+        }
+
+        return ResultCode::Success;
+    }
+
+    ResultCode TimeIntegrityGuard::Shutdown() {
+        return Stop();
+    }
+
+    void TimeIntegrityGuard::SetThreatCallback(ThreatCallback callback) {
+        m_threatCallback = callback;
+    }
+
+    // =========================================================
+    // 🛡️ حماية عمليات النظام باستخدام __try / __except
+    // =========================================================
+
+    bool TimeIntegrityGuard::GetLastShutdownTime(ULARGE_INTEGER* shutdownTime) {
+        if (!shutdownTime) return false;
+
+        __try {
             HKEY hKey;
-            // هذا المسار يحتوي على معلومات النظام الحساسة 
             if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\Windows", 0, KEY_READ, &hKey) == ERROR_SUCCESS) {
                 DWORD type;
-                DWORD size = sizeof(ULARGE_INTEGER); // 64-bit time 
-
-                // القيمة مخزنة كـ Binary 
+                DWORD size = sizeof(ULARGE_INTEGER);
                 if (RegQueryValueExW(hKey, L"ShutdownTime", NULL, &type, (LPBYTE)shutdownTime, &size) == ERROR_SUCCESS) {
                     RegCloseKey(hKey);
                     return true;
                 }
                 RegCloseKey(hKey);
             }
-            RegCloseKey(hKey);
-            return false;
         }
-        // دالة مساعدة لتحويل SYSTEMTIME إلى رقم 64-بت للمقارنة 
-        ULONGLONG TimeToUInt64(const SYSTEMTIME& st) {
-            FILETIME ft;
-            SystemTimeToFileTime(&st, &ft);
-            ULARGE_INTEGER ul;
-            ul.LowPart = ft.dwLowDateTime;
-            ul.HighPart = ft.dwHighDateTime;
-            return ul.QuadPart;
+        __except (EXCEPTION_EXECUTE_HANDLER) {
+            // تجاهل أخطاء صلاحيات الريجستري (Access Denied) للويندوز
         }
-        // الدالة الرئيسية لفحص الوقت من الإنترنت 
-        bool IsInternetTimeTampered() {
-            HINTERNET hInternet = InternetOpenA("TimeChecker", INTERNET_OPEN_TYPE_PRECONFIG, NULL, NULL, 0);
-            if (!hInternet) return false; // فشل في فتح الاتصال (ربما لا يوجد إنترنت) 
+        return false;
+    }
 
-            // نستخدم Google كمصدر موثوق للوقت 
-            // INTERNET_FLAG_RELOAD: يجبره على جلب البيانات من السيرفر وليس من الكاش 
-            HINTERNET hConnect = InternetOpenUrlA(hInternet, "http://www.google.com", NULL, 0, INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE, 0);
+    ULONGLONG TimeIntegrityGuard::TimeToUInt64(const SYSTEMTIME& st) {
+        FILETIME ft;
+        SystemTimeToFileTime(&st, &ft);
+        ULARGE_INTEGER ul;
+        ul.LowPart = ft.dwLowDateTime;
+        ul.HighPart = ft.dwHighDateTime;
+        return ul.QuadPart;
+    }
 
-            if (!hConnect) {
-                InternetCloseHandle(hInternet);
-                return false; // فشل الاتصال بالسيرفر 
-            }
+    bool TimeIntegrityGuard::IsInternetTimeTampered() {
+        HINTERNET hInternet = NULL;
+        HINTERNET hConnect = NULL;
+        bool isTampered = false;
 
-            char dateBuffer[256];
-            DWORD bufferLen = sizeof(dateBuffer);
-            DWORD index = 0;
+        // 🛡️ حماية اتصالات الشبكة من التسبب بانهيار عند انقطاع الإنترنت المفاجئ
+        __try {
+            hInternet = InternetOpenA("TimeChecker", INTERNET_OPEN_TYPE_PRECONFIG, NULL, NULL, 0);
+            if (hInternet) {
+                hConnect = InternetOpenUrlA(hInternet, "http://www.google.com", NULL, 0, INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE, 0);
+                if (hConnect) {
+                    char dateBuffer[256];
+                    DWORD bufferLen = sizeof(dateBuffer);
+                    DWORD index = 0;
 
-            // طلب معلومة "Date" من الهيدر (HTTP Header) 
-            if (HttpQueryInfoA(hConnect, HTTP_QUERY_DATE, dateBuffer, &bufferLen, &index)) {
-                SYSTEMTIME serverTime, localTime;
+                    if (HttpQueryInfoA(hConnect, HTTP_QUERY_DATE, dateBuffer, &bufferLen, &index)) {
+                        SYSTEMTIME serverTime, localTime;
 
-                // تحويل النص (مثل "Sun, 15 Feb 2026...") إلى وقت نظام 
-                if (InternetTimeToSystemTimeA(dateBuffer, &serverTime, 0)) {
+                        if (InternetTimeToSystemTimeA(dateBuffer, &serverTime, 0)) {
+                            GetSystemTime(&localTime);
 
-                    // جلب وقت الجهاز الحالي (UTC) للمقارنة 
-                    GetSystemTime(&localTime);
+                            ULONGLONG serverTicks = TimeToUInt64(serverTime);
+                            ULONGLONG localTicks = TimeToUInt64(localTime);
 
-                    ULONGLONG serverTicks = TimeToUInt64(serverTime);
-                    ULONGLONG localTicks = TimeToUInt64(localTime);
+                            long long diff = (long long)serverTicks - (long long)localTicks;
+                            long long absDiff = std::abs(diff);
 
-                    // حساب الفرق (القيمة المطلقة) 
-                    // ملاحظة: التعامل مع unsigned long long يحتاج حذر عند الطرح 
-                    long long diff = (long long)serverTicks - (long long)localTicks;
-                    long long absDiff = std::abs(diff);
+                            long long threshold = 120 * 10000000LL; // ساعتين كحد أقصى
 
-                    // 10000000 Ticks = 1 ثانية 
-                    // سنسمح بفرق دقيقتين (120 ثانية) لاختلاف التوقيت الشبكي البسيط 
-                    long long threshold = 120 * 10000000LL;
-
-                    InternetCloseHandle(hConnect);
-                    InternetCloseHandle(hInternet);
-
-                    if (absDiff > threshold) {
-                        // الفرق كبير جداً! هناك تلاعب 
-                        return true;
-
-                    }
-
-                    // الوقت سليم 
-                    return false;
-                }
-            }
-
-            InternetCloseHandle(hConnect);
-            InternetCloseHandle(hInternet);
-            return false; // لم نتمكن من التحقق (فشل قراءة التاريخ) 
-        }
-        bool IsTimeFlowBroken() {
-            FILETIME currentFt;
-            ULARGE_INTEGER nowTime;
-            GetSystemTimeAsFileTime(&currentFt);
-            nowTime.LowPart = currentFt.dwLowDateTime;
-            nowTime.HighPart = currentFt.dwHighDateTime;
-            // ========================================================= 
-            // المستوى الأول: فحص عداد المعالج (للأمان الإضافي) 
-            // ========================================================= 
-            ULONGLONG hardwareUptime = GetTickCount64();
-
-            // سنحتفظ بمنطقك القديم كخط دفاع أول، لكنه ليس الأساسي الآن 
-            HMODULE hNtDll = LoadLibrary("ntdll.dll");
-            if (hNtDll) {
-                PNtQuerySystemInformation NtQuerySystemInformation =
-                    (PNtQuerySystemInformation)GetProcAddress(hNtDll, "NtQuerySystemInformation");
-
-                if (NtQuerySystemInformation) {
-                    KSYSTEM_TIME_INFORMATION timeInfo;
-                    ULONG retLength = 0;
-                    // SystemTimeOfDayInformation = 3 
-                    if (NtQuerySystemInformation((SYSTEM_INFORMATION_CLASS)3, &timeInfo, sizeof(timeInfo), &retLength) == 0) {
-                        ULONGLONG kernelDiff = timeInfo.KeSystemTime.QuadPart - timeInfo.KeBootTime.QuadPart;
-                        ULONGLONG kernelUptimeMs = kernelDiff / 10000;
-                        long long diff = std::abs((long long)hardwareUptime - (long long)kernelUptimeMs);
-
-                        // إذا كان الفرق هائلاً جداً (أكثر من 10 دقائق)، فهذا تلاعب فاضح 
-                        if (diff > 600000) {
-                            FreeLibrary(hNtDll);
-                            return true;
+                            if (absDiff > threshold) {
+                                isTampered = true;
+                            }
                         }
                     }
                 }
-                FreeLibrary(hNtDll);
             }
-
-            // ========================================================= 
-            // المستوى الثاني (القاتل): فحص ملفات من المستقبل 
-            // هذا هو الكود الذي سيمسك المستخدم حتى لو عدل الويندوز نفسه 
-            // ========================================================= 
-
-            // سنفحص ملف سجل النظام لأنه يتحدث باستمرار 
-            // System.evtx 
-            LPCWSTR targetFile = L"C:\\Windows\\System32\\winevt\\Logs\\System.evtx";
-
-            WIN32_FILE_ATTRIBUTE_DATA fileInfo;
-
-            // محاولة جلب معلومات الملف 
-            if (GetFileAttributesExW(targetFile, GetFileExInfoStandard, &fileInfo)) {
-
-                // 1. جلب الوقت الحالي للنظام (الذي زوره المستخدم) 
-                FILETIME currentFt;
-                GetSystemTimeAsFileTime(&currentFt);
-
-                ULARGE_INTEGER nowTime, fileTime;
-
-                nowTime.LowPart = currentFt.dwLowDateTime;
-                nowTime.HighPart = currentFt.dwHighDateTime;
-
-                fileTime.LowPart = fileInfo.ftLastWriteTime.dwLowDateTime;
-                fileTime.HighPart = fileInfo.ftLastWriteTime.dwHighDateTime;
-
-                // المعادلة: 
-                // إذا كان (تاريخ تعديل الملف) > (الوقت الحالي) 
-                // فهذا يعني أن الملف "قادم من المستقبل"، إذن المستخدم عاد بالزمن للوراء! 
-
-                // نضيف هامش خطأ بسيط (مثلاً دقيقة واحدة) لتجنب فروقات التوقيت البسيطة 
-                // 1 دقيقة = 600,000,000 Ticks (بوحدة 100 نانو ثانية) 
-                // للسهولة، سنقارن مباشرة: هل الملف أحدث من الآن؟ 
-
-                if (fileTime.QuadPart > (nowTime.QuadPart + 10000000)) { // +1 ثانية هامش 
-                    return true; // تلاعب مؤكد 100% 
-                }
-            }
-            else {
-                // إذا لم نستطع قراءة ملف النظام، نجرب مجلد الويندوز نفسه كبديل 
-                if (GetFileAttributesExW(L"C:\\Windows", GetFileExInfoStandard, &fileInfo)) {
-                    FILETIME currentFt;
-                    GetSystemTimeAsFileTime(&currentFt);
-                    ULARGE_INTEGER nowTime, fileTime;
-                    nowTime.LowPart = currentFt.dwLowDateTime;
-                    nowTime.HighPart = currentFt.dwHighDateTime;
-                    fileTime.LowPart = fileInfo.ftLastWriteTime.dwLowDateTime;
-                    fileTime.HighPart = fileInfo.ftLastWriteTime.dwHighDateTime;
-
-                    if (fileTime.QuadPart > nowTime.QuadPart) {
-                        return true;
-                    }
-                }
-
-            }
-            // ======================================================== = 
-            // 3. الفخ الثالث (الجديد): فحص سجل الإغلاق في الريجستري 
-            // ========================================================= 
-            ULARGE_INTEGER lastShutdown;
-            if (GetLastShutdownTime(&lastShutdown)) {
-                // إذا كان آخر وقت إغلاق للجهاز هو "غداً" أو "العام القادم" 
-                // وأنت تشغله "اليوم" (حسب التاريخ المزور) 
-                // فهذا مستحيل فيزيائياً 
-                if (lastShutdown.QuadPart > (nowTime.QuadPart + 600000000)) {
-                    return true; // تلاعب: الجهاز تم إغلاقه في المستقبل! 
-                }
-            }
-            // ======================================================== = 
-             // 4. الفخ الرابع (الجديد): فحص الوقت من موقع خارجي 
-             // ========================================================= 
-
-            if (IsInternetTimeTampered()) {
-                return true;
-            }
-            return false; // النظام سليم 
         }
-    
+        __except (EXCEPTION_EXECUTE_HANDLER) {
+            isTampered = false;
+        }
+
+        // 🧹 تنظيف الذاكرة (إغلاق الروابط) بعد الفحص بأمان
+        if (hConnect) InternetCloseHandle(hConnect);
+        if (hInternet) InternetCloseHandle(hInternet);
+
+        return isTampered;
+    }
+
 }

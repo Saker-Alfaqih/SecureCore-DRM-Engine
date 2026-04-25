@@ -22,6 +22,7 @@ namespace SecureCore {
 
     ResultCode SecureKeyHandler::Start() {
         m_active.store(true);
+        m_sessionEntropy = GenerateRandomBytes(32); // توليد 32 بايت عشوائية عند كل تشغيل
         return ResultCode::Success;
     }
 
@@ -36,39 +37,36 @@ namespace SecureCore {
 
     // 🛡️ الأداة 1: تشفير المفتاح في الـ RAM باستخدام DPAPI الخاص بويندوز
     std::vector<uint8_t> SecureKeyHandler::EncryptKey(const std::vector<uint8_t>& key) {
-        if (key.empty()) return {};
+        if (key.empty() || m_sessionEntropy.empty()) return {};
 
-        DATA_BLOB dataIn;
-        dataIn.pbData = const_cast<BYTE*>(key.data());
-        dataIn.cbData = static_cast<DWORD>(key.size());
-
+        DATA_BLOB dataIn = { static_cast<DWORD>(key.size()), const_cast<BYTE*>(key.data()) };
+        DATA_BLOB entropyBlob = { static_cast<DWORD>(m_sessionEntropy.size()), const_cast<BYTE*>(m_sessionEntropy.data()) };
         DATA_BLOB dataOut;
-        if (!CryptProtectData(&dataIn, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &dataOut)) {
+
+        // 🚀 لاحظ التغيير هنا: مررنا entropyBlob بدلاً من nullptr
+        if (!CryptProtectData(&dataIn, L"SecureCoreToken", &entropyBlob, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &dataOut)) {
             return {};
         }
 
         std::vector<uint8_t> encryptedKey(dataOut.pbData, dataOut.pbData + dataOut.cbData);
         LocalFree(dataOut.pbData);
-
         return encryptedKey;
     }
-
-    // 🛡️ الأداة 2: فك التشفير اللحظي في الـ RAM
+    //// 🛡️ الأداة 2: فك التشفير اللحظي في الـ RAM
     std::vector<uint8_t> SecureKeyHandler::DecryptKey(const std::vector<uint8_t>& encryptedKey) {
-        if (encryptedKey.empty()) return {};
+        if (encryptedKey.empty() || m_sessionEntropy.empty()) return {};
 
-        DATA_BLOB dataIn;
-        dataIn.pbData = const_cast<BYTE*>(encryptedKey.data());
-        dataIn.cbData = static_cast<DWORD>(encryptedKey.size());
-
+        DATA_BLOB dataIn = { static_cast<DWORD>(encryptedKey.size()), const_cast<BYTE*>(encryptedKey.data()) };
+        DATA_BLOB entropyBlob = { static_cast<DWORD>(m_sessionEntropy.size()), const_cast<BYTE*>(m_sessionEntropy.data()) };
         DATA_BLOB dataOut;
-        if (!CryptUnprotectData(&dataIn, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &dataOut)) {
+
+        // 🚀 فك التشفير سيطلب نفس الـ Entropy، وإلا سيفشل فوراً
+        if (!CryptUnprotectData(&dataIn, nullptr, &entropyBlob, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &dataOut)) {
             return {};
         }
 
         std::vector<uint8_t> decryptedKey(dataOut.pbData, dataOut.pbData + dataOut.cbData);
         LocalFree(dataOut.pbData);
-
         return decryptedKey;
     }
 
